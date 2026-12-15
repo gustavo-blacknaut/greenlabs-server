@@ -5,8 +5,10 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +51,8 @@ func (p *Peer) enviar(dados []byte) {
 type Hub struct {
 	mu            sync.RWMutex
 	salas         map[string]map[string]*Peer
+	senhas        map[string]string
+	senhaServidor string
 	limitePorSala int
 
 	// Cada cliente manda ping uma vez por segundo. No Node, cada ping disparava
@@ -64,21 +68,26 @@ type Hub struct {
 	// permite trocar malha por retransmissor sem mudar nenhum cliente.
 	sfu *SFU
 
-	iniciadoEm      string
-	totalConexoes   atomic.Uint64
-	totalRepassadas atomic.Uint64
-	encerrar        chan struct{}
-	encerrarUmaVez  sync.Once
+	iniciadoInstante time.Time
+	iniciadoEm       string
+	totalConexoes    atomic.Uint64
+	totalRepassadas  atomic.Uint64
+	encerrar         chan struct{}
+	encerrarUmaVez   sync.Once
 }
 
 func NovoHub(sfu *SFU) *Hub {
+	agora := time.Now().UTC()
 	h := &Hub{
-		sfu:           sfu,
-		salas:         make(map[string]map[string]*Peer),
-		pingSujas:     make(map[string]struct{}),
-		iniciadoEm:    time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
-		encerrar:      make(chan struct{}),
-		limitePorSala: limiteDoAmbiente("GREENLABS_MAX_POR_SALA", 200, 10000),
+		sfu:              sfu,
+		salas:            make(map[string]map[string]*Peer),
+		senhas:           make(map[string]string),
+		senhaServidor:    strings.TrimSpace(os.Getenv("GREENLABS_SERVER_PASSWORD")),
+		pingSujas:        make(map[string]struct{}),
+		iniciadoInstante: agora,
+		iniciadoEm:       agora.Format("2006-01-02T15:04:05.000Z"),
+		encerrar:         make(chan struct{}),
+		limitePorSala:    limiteDoAmbiente("GREENLABS_MAX_POR_SALA", 200, 10000),
 	}
 	go h.esvaziarPings()
 	return h
@@ -100,15 +109,29 @@ func (h *Hub) TotalSalas() int {
 	return len(h.salas)
 }
 
+func (h *Hub) ProtegidoPorSenha() bool {
+	return h.senhaServidor != ""
+}
+
 // ---------------------------------------------------------------- mensagens
 
 type mensagemEntrada struct {
-	Tipo      string          `json:"type"`
-	Para      string          `json:"to"`
-	Sala      string          `json:"roomId"`
-	Nome      string          `json:"name"`
-	Timestamp json.RawMessage `json:"timestamp"`
-	RTT       json.RawMessage `json:"rtt"`
+	Tipo           string          `json:"type"`
+	Para           string          `json:"to"`
+	Sala           string          `json:"roomId"`
+	Nome           string          `json:"name"`
+	Senha          string          `json:"senha"`
+	Password       string          `json:"password"`
+	ServerPassword string          `json:"serverPassword"`
+	Timestamp      json.RawMessage `json:"timestamp"`
+	RTT            json.RawMessage `json:"rtt"`
+}
+
+func (m *mensagemEntrada) senhaInformada() string {
+	if m.Senha != "" {
+		return m.Senha
+	}
+	return m.Password
 }
 
 func (h *Hub) Tratar(p *Peer, bruto []byte) {
@@ -179,6 +202,23 @@ func comCampoFrom(bruto []byte, de string) []byte {
 func (h *Hub) entrar(p *Peer, m *mensagemEntrada) {
 	h.Sair(p)
 
+	senha := m.senhaInformada()
+	if h.senhaServidor != "" {
+		// Quando GREENLABS_SERVER_PASSWORD esta configurada, aceita a senha do
+		// servidor via "serverPassword" (permitindo senha de sala independente em
+		// "password"/"senha") ou como fallback em "password"/"senha" para clientes
+		// que enviam apenas um campo de senha.
+		senhaServidorInformada := m.ServerPassword
+		if senhaServidorInformada == "" {
+			senhaServidorInformada = senha
+			senha = ""
+		}
+		if subtle.ConstantTimeCompare([]byte(senhaServidorInformada), []byte(h.senhaServidor)) != 1 {
+			p.conexao.RejeitarComCodigo(4001, "Senha do servidor incorreta")
+			return
+		}
+	}
+
 	sala := strings.TrimSpace(m.Sala)
 	if sala == "" {
 		sala = salaPadrao
@@ -198,6 +238,18 @@ func (h *Hub) entrar(p *Peer, m *mensagemEntrada) {
 
 	h.mu.Lock()
 	membros, ok := h.salas[sala]
+	if ok {
+		if senhaSala := h.senhas[sala]; senhaSala != "" {
+			if subtle.ConstantTimeCompare([]byte(senha), []byte(senhaSala)) != 1 {
+				h.mu.Unlock()
+				p.mu.Lock()
+				p.sala = ""
+				p.mu.Unlock()
+				p.conexao.RejeitarComCodigo(4001, "Senha incorreta")
+				return
+			}
+		}
+	}
 	if len(membros) >= h.limitePorSala {
 		h.mu.Unlock()
 		p.mu.Lock()
@@ -209,6 +261,9 @@ func (h *Hub) entrar(p *Peer, m *mensagemEntrada) {
 	if !ok {
 		membros = make(map[string]*Peer)
 		h.salas[sala] = membros
+		if senha != "" {
+			h.senhas[sala] = senha
+		}
 	}
 	// A lista vai para quem entrou, então é tirada antes da própria inclusão.
 	jaEstavam := make([]*Peer, 0, len(membros))
@@ -340,6 +395,7 @@ func (h *Hub) Sair(p *Peer) {
 	}
 	if restantes == 0 {
 		delete(h.salas, sala)
+		delete(h.senhas, sala)
 	}
 	h.mu.Unlock()
 

@@ -154,11 +154,13 @@ atropelado por um `.env` esquecido na pasta.
 
 ### Endpoints
 
-| Rota     | O que devolve                                        |
-| -------- | ---------------------------------------------------- |
-| `/`      | estado resumido e quantas salas estão ativas          |
-| `/rooms` | cada sala, com participantes e o ping de cada um      |
-| `/stats` | desde quando está no ar, total de conexões e repasses |
+| Rota         | O que devolve                                                  |
+| ------------ | -------------------------------------------------------------- |
+| `/`          | estado resumido e quantas salas estão ativas                   |
+| `/rooms`     | cada sala, proteção por senha, participantes e ping de cada um |
+| `/stats`     | desde quando está no ar, modo SFU/P2P, `serverProtected`, conexões e repasses |
+| `/metrics`   | métricas no formato Prometheus text exposition                 |
+| `/dashboard` | painel web administrativo em tempo real (GreenLabs 2.0)        |
 
 ```bash
 curl http://localhost:25640/rooms
@@ -195,9 +197,11 @@ público. Custa banda e CPU daqui.
 > sinalização funciona, todo mundo entra na sala, o ping mostra 30 ms e a tela
 > fica preta. Se é isso que está acontecendo, é essa flag.
 
-Para saber qual modo está no ar, entre com duas abas na mesma sala. Em modo SFU
-a lista de participantes que o servidor manda na entrada vem vazia de propósito,
-porque ninguém é apresentado a ninguém.
+Para saber qual modo está no ar, consulte `/stats` ou `/dashboard`, ou entre com
+duas abas na mesma sala. Em modo SFU, a mensagem `joined` continua trazendo a
+lista de participantes (`peers`) para que todos apareçam na tela, acompanhada do
+campo `"sfu": true` para que os clientes negociem a mídia com o servidor em vez
+de abrir conexões diretas entre si.
 
 ---
 
@@ -230,7 +234,7 @@ A checagem não é "o arquivo existe" e sim **"o arquivo roda"** - um download
 interrompido deixa um arquivo com tamanho, que passaria num teste de existência
 e quebraria só na hora de subir, com uma mensagem que não ajuda em nada.
 
-### Pterodactyl (egg pronto)### Pterodactyl (egg pronto)
+### Pterodactyl (egg pronto)
 
 Em [`pterodactyl/egg-greenlabs.json`](pterodactyl/egg-greenlabs.json).
 
@@ -460,8 +464,11 @@ O cliente abre um WebSocket na raiz e manda JSON.
 **Entrar numa sala**
 
 ```json
-{ "type": "join", "roomId": "call1", "name": "Fulano" }
+{ "type": "join", "roomId": "call1", "name": "Fulano", "serverPassword": "opcional", "senha": "opcional" }
 ```
+
+- **Senha do servidor (`GREENLABS_SERVER_PASSWORD`)**: opcional. Quando definida no servidor, **todo** participante precisa enviá-la em `serverPassword` (ou em `password` / `senha` como fallback) ao entrar em qualquer sala; caso contrário, a conexão é encerrada com código `4001` e motivo `"Senha do servidor incorreta"`. O estado aparece em `/stats` (`"serverProtected": true`) e como selo `"Servidor protegido por senha"` no `/dashboard`, sem nunca expor o valor da senha.
+- **Senha por sala (`senha` / `password`)**: opcional e independente. Funciona normalmente quando `GREENLABS_SERVER_PASSWORD` está vazia, ou em conjunto com `serverPassword` quando a senha global está ativa. Quem cria a sala define a senha e os demais participantes precisam enviar o mesmo valor (caso contrário, a conexão é encerrada com código `4001` e motivo `"Senha incorreta"`). Salas criadas sem senha continuam abertas normalmente.
 
 Resposta para quem entrou:
 
@@ -589,7 +596,8 @@ o segundo fecha apenas a conexao excedente com codigo WebSocket 1013 e motivo
 `Sala cheia`. Ajuste esses limites conforme medicao de midia e recursos reais,
 nao apenas conforme a quantidade desejada de usuarios.
 
-`/stats` inclui `activeConnections`, `maxConnections` e `maxPeersPerRoom`.
+`/stats` inclui `activeConnections`, `maxConnections`, `maxPeersPerRoom` e `serverProtected`.
+No modo SFU, `GREENLABS_SFU_UDP_BUFFER` (padrão `16777216` = 16 MiB, com fallback para 8 MiB) e `GREENLABS_SFU_MIN_BITRATE` (padrão `800000`) ajustam buffers de rede e piso de bitrate REMB.
 O encerramento do servidor tambem fecha os sockets WebSocket, que nao sao
 recolhidos automaticamente pelo shutdown HTTP.
 

@@ -43,6 +43,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,7 +134,7 @@ func (p *ponte) atender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	destino, err := p.validar(alvo)
+	destinoHost, destinoIP, err := p.validar(alvo)
 	if err != nil {
 		// O motivo vai para o cliente de proposito: sem ele, quem esta tentando
 		// usar a ponte de boa-fe nao tem como saber o que corrigir. Nenhuma das
@@ -142,10 +143,7 @@ func (p *ponte) atender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	origem, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if xff := r.Header.Get("X-Real-IP"); xff != "" {
-		origem = xff
-	}
+	origem := ipOrigem(r)
 	if !p.reservar(origem) {
 		http.Error(w, "muitas conexoes; tente daqui a pouco", http.StatusTooManyRequests)
 		return
@@ -161,25 +159,32 @@ func (p *ponte) atender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deLa, err := net.DialTimeout("tcp", destino, 10*time.Second)
+	// Disca diretamente o IP já validado para eliminar a janela de DNS rebinding.
+	deLa, err := net.DialTimeout("tcp", destinoIP, 10*time.Second)
 	if err != nil {
 		http.Error(w, "nao consegui alcancar o destino", http.StatusBadGateway)
 		return
 	}
 	defer deLa.Close()
+	if nodelay, ok := deLa.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nodelay.SetNoDelay(true)
+	}
 
 	daqui, buffer, err := sequestrador.Hijack()
 	if err != nil {
 		return
 	}
 	defer daqui.Close()
+	if nodelay, ok := daqui.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nodelay.SetNoDelay(true)
+	}
 
 	// Reescreve a requisição para o destino: mesmo caminho e mesmos cabeçalhos
 	// de upgrade, com o Host trocado pelo de lá.
 	pedido := r.Clone(context.Background())
 	pedido.URL.Scheme = "http"
-	pedido.URL.Host = destino
-	pedido.Host = destino
+	pedido.URL.Host = destinoHost
+	pedido.Host = destinoHost
 	pedido.RequestURI = ""
 	pedido.URL.RawQuery = removerAlvo(r.URL.Query())
 
@@ -187,7 +192,7 @@ func (p *ponte) atender(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Printf("%s -> %s", origem, destino)
+	log.Printf("%s -> %s (%s)", origem, destinoHost, destinoIP)
 
 	// Se o cliente já mandou bytes junto do handshake, eles estão no buffer.
 	if buffer != nil && buffer.Reader.Buffered() > 0 {
@@ -224,8 +229,33 @@ func copiar(a, b net.Conn) {
 	<-pronto
 }
 
+func confiarProxy() bool {
+	v := strings.TrimSpace(os.Getenv("PONTE_TRUST_PROXY"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func ipOrigem(r *http.Request) string {
+	origem, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		origem = r.RemoteAddr
+	}
+	if !confiarProxy() {
+		return origem
+	}
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+		return xri
+	}
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if primeiro := strings.TrimSpace(strings.SplitN(xff, ",", 2)[0]); primeiro != "" {
+			return primeiro
+		}
+	}
+	return origem
+}
+
 // validar é onde o proxy deixa de ser aberto.
-func (p *ponte) validar(alvo string) (string, error) {
+// Devolve (host:porta para o header Host, ipValidado:porta para discar sem re-resolver DNS).
+func (p *ponte) validar(alvo string) (string, string, error) {
 	alvo = strings.TrimSpace(alvo)
 	alvo = strings.TrimPrefix(alvo, "ws://")
 	alvo = strings.TrimPrefix(alvo, "http://")
@@ -233,11 +263,11 @@ func (p *ponte) validar(alvo string) (string, error) {
 
 	host, portaTexto, err := net.SplitHostPort(alvo)
 	if err != nil {
-		return "", fmt.Errorf("use host:porta")
+		return "", "", fmt.Errorf("use host:porta")
 	}
 	porta, err := strconv.Atoi(portaTexto)
 	if err != nil || porta < p.portaMinima || porta > p.portaMaxima {
-		return "", fmt.Errorf("porta fora da faixa permitida (%d-%d)", p.portaMinima, p.portaMaxima)
+		return "", "", fmt.Errorf("porta fora da faixa permitida (%d-%d)", p.portaMinima, p.portaMaxima)
 	}
 
 	// Resolve ANTES de conectar e olha TODOS os endereços.
@@ -248,15 +278,19 @@ func (p *ponte) validar(alvo string) (string, error) {
 	// qualquer apontando para onde quiser.
 	ips, err := net.DefaultResolver.LookupIPAddr(context.Background(), host)
 	if err != nil || len(ips) == 0 {
-		return "", fmt.Errorf("nao consegui resolver o endereco")
+		return "", "", fmt.Errorf("nao consegui resolver o endereco")
 	}
+	var escolhido net.IP
 	for _, ip := range ips {
 		if !ehPublico(ip.IP) {
-			return "", fmt.Errorf("destino aponta para endereco interno; a ponte so alcanca a internet")
+			return "", "", fmt.Errorf("destino aponta para endereco interno; a ponte so alcanca a internet")
+		}
+		if escolhido == nil || (escolhido.To4() == nil && ip.IP.To4() != nil) {
+			escolhido = ip.IP
 		}
 	}
 
-	return net.JoinHostPort(host, portaTexto), nil
+	return net.JoinHostPort(host, portaTexto), net.JoinHostPort(escolhido.String(), portaTexto), nil
 }
 
 // ehPublico recusa tudo que não seja internet aberta.

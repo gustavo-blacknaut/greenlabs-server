@@ -82,7 +82,9 @@ const ajuda = `Servidor de sinalizacao GreenLabs (Go)
 Endpoints:
   /                 estado resumido
   /rooms            salas e participantes
-  /stats            contadores desde a subida`
+  /stats            contadores desde a subida
+  /metrics          metricas no formato Prometheus
+  /dashboard        painel web administrativo`
 
 func main() {
 	defer concluirLogs()

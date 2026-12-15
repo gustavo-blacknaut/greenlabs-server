@@ -81,7 +81,7 @@ func perguntarSimNao(leitor *bufio.Reader, pergunta string, padrao bool) bool {
 // Pterodactyl) a entrada padrão não é um terminal e ficar esperando resposta
 // prenderia o servidor para sempre.
 func perguntarConfiguracao(opts *opcoes) {
-	if opts.porta != 0 || opts.tunel != "" {
+	if opts.porta != 0 || opts.tunel != "" || opts.sfu {
 		return // quem passou argumento já decidiu
 	}
 	if !entradaEhTerminal() {
@@ -96,6 +96,13 @@ func perguntarConfiguracao(opts *opcoes) {
 		opts.porta = n
 	} else if resposta != padrao {
 		fmt.Printf("  %sporta invalida, usando %s%s\n", corCinza, padrao, corReset)
+	}
+
+	fmt.Println()
+	fmt.Println("  " + corCinza + "No modo SFU, o video passa por este servidor (melhor para" + corReset)
+	fmt.Println("  " + corCinza + "VPS/internet e roteadores restritivos; exige banda daqui)." + corReset)
+	if perguntarSimNao(leitor, "Ativar modo SFU?", false) {
+		opts.sfu = true
 	}
 
 	fmt.Println()

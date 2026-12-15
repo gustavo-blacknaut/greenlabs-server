@@ -111,8 +111,8 @@ func AceitarWebSocket(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 
 	// Sinalização é feita de mensagens pequenas onde latência é tudo: agrupar
 	// pacotes por Nagle só adiciona espera.
-	if tcp, ok := rede.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
+	if nodelay, ok := rede.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nodelay.SetNoDelay(true)
 	}
 
 	soma := sha1.Sum([]byte(chave + guidWebSocket))
@@ -173,8 +173,15 @@ func (c *Conn) EnviarPing() error {
 // O motivo vai no quadro de fechamento, entendido tambem por clientes que
 // nao conhecem uma mensagem JSON de erro. 1013 indica sobrecarga temporaria.
 func (c *Conn) Rejeitar(motivo string) {
-	dados := []byte{0x03, 0xF5} // 1013
-	dados = append(dados, []byte(motivo)...)
+	c.RejeitarComCodigo(1013, motivo)
+}
+
+// RejeitarComCodigo envia um quadro de fechamento com o código WebSocket e
+// motivo especificados e encerra a conexão.
+func (c *Conn) RejeitarComCodigo(codigo uint16, motivo string) {
+	dados := make([]byte, 2+len(motivo))
+	binary.BigEndian.PutUint16(dados[0:2], codigo)
+	copy(dados[2:], motivo)
 	_ = c.enfileirar(quadroSaida{opcode: opFechar, dados: dados})
 	c.Fechar()
 }

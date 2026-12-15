@@ -2,7 +2,7 @@
 # A imagem final não tem shell, gerenciador de pacotes nem runtime - é o
 # executável e mais nada, por volta de 11 MB.
 
-FROM golang:1.23-alpine AS compilacao
+FROM golang:1.24-alpine AS compilacao
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY src/ ./src/

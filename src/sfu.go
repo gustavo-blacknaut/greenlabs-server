@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/rtcp"
@@ -37,12 +38,158 @@ import (
 // nenhum deles precisou mudar para funcionar com ele.
 const IDdoSFU = "sfu"
 
+const (
+	// MTU Ethernet + cabecalhos RTP para leitura sem alocacao por pacote.
+	tamanhoBufferRTP = 1500
+
+	// Filas desacopladas por assinante: video acomoda rajadas completas de IDR
+	// 1080p/4K sem falso descarte em espectadores saudaveis; audio prioriza
+	// latencia minima.
+	filaPacotesVideo = 256
+	filaPacotesAudio = 64
+
+	// Intervalo minimo entre PLIs encaminhados ao publicador por faixa.
+	// Evita inundar o encoder com IDRs seguidos quando varios espectadores
+	// entram ou pedem quadro-chave ao mesmo tempo.
+	intervaloMinimoPLI = 300 * time.Millisecond
+
+	// Segunda tentativa de PLI apos um assinante vincular na faixa de video.
+	atrasoRetryPLI = 400 * time.Millisecond
+
+	// Buffers de socket UDP do mux de midia (padrao 16 MiB com fallback 8 MiB).
+	bufferUDPPadrao   = 16 << 20
+	bufferUDPFallback = 8 << 20
+	bufferUDPMaximo   = 128 << 20
+
+	// Parametros SDP do Opus para audio estereo de alta qualidade + FEC em banda.
+	opusSDPFmtpLine = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"
+)
+
+// pacoteRTP representa um pacote RTP bruto compartilhado somente-leitura entre
+// todos os assinantes de uma faixa atraves de contagem de referencias.
+type pacoteRTP struct {
+	buf  []byte
+	n    int
+	refs atomic.Int32
+}
+
+var poolPacoteRTP = sync.Pool{
+	New: func() any {
+		return &pacoteRTP{
+			buf: make([]byte, tamanhoBufferRTP),
+		}
+	},
+}
+
+func obterPacoteRTP() *pacoteRTP {
+	p := poolPacoteRTP.Get().(*pacoteRTP)
+	p.n = 0
+	p.refs.Store(0)
+	return p
+}
+
+func (p *pacoteRTP) liberar() {
+	if p.refs.Add(-1) == 0 {
+		p.n = 0
+		poolPacoteRTP.Put(p)
+	}
+}
+
+// assinanteFaixa desacopla a entrega de RTP para um unico espectador. Cada
+// espectador tem seu proprio TrackLocalStaticRTP e fila limitada com politica
+// drop-oldest sob congestionamento: um par lento nunca atrasa o publicador nem
+// os outros espectadores da sala.
+type assinanteFaixa struct {
+	*webrtc.TrackLocalStaticRTP
+	peer       string
+	faixa      *faixaEncaminhada
+	sender     *webrtc.RTPSender
+	fila       chan *pacoteRTP
+	parar      chan struct{}
+	fechado    atomic.Bool
+	fecharVez  sync.Once
+	aoVincular func()
+}
+
+func (a *assinanteFaixa) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+	codec, err := a.TrackLocalStaticRTP.Bind(ctx)
+	if err == nil && a.aoVincular != nil {
+		a.aoVincular()
+	}
+	return codec, err
+}
+
+func (a *assinanteFaixa) enfileirar(p *pacoteRTP) {
+	if a.fechado.Load() {
+		p.liberar()
+		return
+	}
+	select {
+	case a.fila <- p:
+		return
+	default:
+		// Fila cheia: descarta o pacote mais antigo (drop-oldest) para manter
+		// latencia minima sem travar o fan-out dos demais participantes.
+		select {
+		case antigo := <-a.fila:
+			antigo.liberar()
+		default:
+		}
+		select {
+		case a.fila <- p:
+			return
+		default:
+			p.liberar()
+		}
+	}
+}
+
+func (a *assinanteFaixa) iniciar() {
+	go func() {
+		for {
+			select {
+			case <-a.parar:
+				a.drenarFila()
+				return
+			case p := <-a.fila:
+				if !a.fechado.Load() {
+					_, _ = a.TrackLocalStaticRTP.Write(p.buf[:p.n])
+				}
+				p.liberar()
+			}
+		}
+	}()
+}
+
+func (a *assinanteFaixa) drenarFila() {
+	for {
+		select {
+		case p := <-a.fila:
+			p.liberar()
+		default:
+			return
+		}
+	}
+}
+
+func (a *assinanteFaixa) fechar() {
+	a.fecharVez.Do(func() {
+		a.fechado.Store(true)
+		close(a.parar)
+	})
+}
+
 // faixaEncaminhada é uma faixa que alguém publicou e que o servidor reenvia.
 type faixaEncaminhada struct {
+	id             string
+	streamID       string
 	sala           string
 	dono           string // peerId de quem publicou
 	origem         *webrtc.TrackRemote
-	saida          *webrtc.TrackLocalStaticRTP
+	codec          webrtc.RTPCodecCapability
+	assinantesMu   sync.Mutex
+	assinantes     atomic.Pointer[[]*assinanteFaixa]
+	encerrada      bool
 	chaveMu        sync.Mutex
 	ultimaChave    time.Time
 	repetindoChave bool
@@ -53,11 +200,76 @@ type faixaEncaminhada struct {
 func (f *faixaEncaminhada) permitirChave(agora time.Time) bool {
 	f.chaveMu.Lock()
 	defer f.chaveMu.Unlock()
-	if !f.ultimaChave.IsZero() && agora.Sub(f.ultimaChave) < 500*time.Millisecond {
+	if !f.ultimaChave.IsZero() && agora.Sub(f.ultimaChave) < intervaloMinimoPLI {
 		return false
 	}
 	f.ultimaChave = agora
 	return true
+}
+
+func (f *faixaEncaminhada) adicionarAssinante(a *assinanteFaixa) bool {
+	f.assinantesMu.Lock()
+	defer f.assinantesMu.Unlock()
+	if f.encerrada {
+		return false
+	}
+	var atual []*assinanteFaixa
+	if ptr := f.assinantes.Load(); ptr != nil {
+		atual = *ptr
+	}
+	nova := make([]*assinanteFaixa, len(atual)+1)
+	copy(nova, atual)
+	nova[len(atual)] = a
+	f.assinantes.Store(&nova)
+	return true
+}
+
+func (f *faixaEncaminhada) removerAssinante(a *assinanteFaixa) {
+	f.assinantesMu.Lock()
+	defer f.assinantesMu.Unlock()
+	ptr := f.assinantes.Load()
+	if ptr == nil || len(*ptr) == 0 {
+		return
+	}
+	atual := *ptr
+	nova := make([]*assinanteFaixa, 0, len(atual))
+	for _, item := range atual {
+		if item != a {
+			nova = append(nova, item)
+		}
+	}
+	f.assinantes.Store(&nova)
+}
+
+func (f *faixaEncaminhada) encerrarAssinantes() []*assinanteFaixa {
+	f.assinantesMu.Lock()
+	f.encerrada = true
+	var antigos []*assinanteFaixa
+	if ptr := f.assinantes.Load(); ptr != nil {
+		antigos = *ptr
+	}
+	vazio := []*assinanteFaixa{}
+	f.assinantes.Store(&vazio)
+	f.assinantesMu.Unlock()
+
+	for _, a := range antigos {
+		a.fechar()
+	}
+	return antigos
+}
+
+func (f *faixaEncaminhada) encaminharPacote(p *pacoteRTP) {
+	ptr := f.assinantes.Load()
+	if ptr == nil || len(*ptr) == 0 {
+		p.n = 0
+		poolPacoteRTP.Put(p)
+		return
+	}
+	lista := *ptr
+	p.refs.Store(int32(len(lista)))
+	for _, a := range lista {
+		a.enfileirar(p)
+	}
 }
 
 type sessaoSFU struct {
@@ -66,9 +278,11 @@ type sessaoSFU struct {
 	enviar  func([]byte)
 
 	mu                  sync.Mutex
-	saidas              map[string]*webrtc.TrackLocalStaticRTP // faixaID -> o que mandamos para ele
+	saidas              map[string]*assinanteFaixa // faixaID -> assinante desacoplado
 	fechada             bool
 	candidatosPendentes []webrtc.ICECandidateInit
+	ofertaEnviada       bool
+	iceSaidaPendentes   [][]byte
 
 	// Uma oferta nossa esperando resposta. Enquanto houver, não dá para fazer
 	// outra: o WebRTC recusa com "have-local-offer -> SetLocal(offer)". Quando
@@ -85,8 +299,30 @@ type SFU struct {
 	faixas       map[string][]*faixaEncaminhada   // sala -> faixas publicadas
 	api          *webrtc.API
 	config       webrtc.Configuration
+	minBitrate   float32
+	udpBuffer    int
 	fecharMidia  func() error
 	fecharUmaVez sync.Once
+}
+
+func lerBufferUDPSFU() int {
+	return limiteDoAmbiente("GREENLABS_SFU_UDP_BUFFER", bufferUDPPadrao, bufferUDPMaximo)
+}
+
+func configurarBufferUDP(conexao *net.UDPConn, desejado int) {
+	aplicar := func(nome string, fn func(int) error) {
+		if err := fn(desejado); err != nil {
+			if desejado > bufferUDPFallback {
+				if errFallback := fn(bufferUDPFallback); errFallback == nil {
+					avisoSFU("buffer UDP de %s em %d bytes recusado (%v); aplicado fallback de 8 MiB", nome, desejado, err)
+					return
+				}
+			}
+			avisoSFU("nao consegui aumentar o buffer UDP de %s para %d bytes: %v", nome, desejado, err)
+		}
+	}
+	aplicar("recepcao", conexao.SetReadBuffer)
+	aplicar("envio", conexao.SetWriteBuffer)
 }
 
 // NovoSFU monta o retransmissor.
@@ -103,27 +339,47 @@ type SFU struct {
 // sozinho pelo STUN.
 func NovoSFU(portaMidia int, enderecoPublico string) *SFU {
 	var fecharMidia func() error
-	// MediaEngine só com o que os clientes do GreenLabs falam. Registrar todos
-	// os codecs padrão faria o servidor aceitar VP8 de um lado e H.264 de outro
-	// dentro da mesma sala, e aí o reenvio não funcionaria: o SFU repassa
-	// pacotes, não transcodifica.
+	// MediaEngine só com o que os clientes do GreenLabs falam: H.264 (Constrained
+	// Baseline, Baseline e Main), VP8 e Opus estéreo com FEC em banda.
 	motor := &webrtc.MediaEngine{}
+	for _, h264 := range []struct {
+		fmtp string
+		pt   webrtc.PayloadType
+	}{
+		{"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", 102},
+		{"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f", 106},
+		{"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f", 108},
+	} {
+		if err := motor.RegisterCodec(webrtc.RTPCodecParameters{
+			RTPCodecCapability: webrtc.RTPCodecCapability{
+				MimeType:     webrtc.MimeTypeH264,
+				ClockRate:    90000,
+				SDPFmtpLine:  h264.fmtp,
+				RTCPFeedback: feedbackDeVideo(),
+			},
+			PayloadType: h264.pt,
+		}, webrtc.RTPCodecTypeVideo); err != nil {
+			erroSFU("nao foi possivel registrar H.264 (%s): %v", h264.fmtp, err)
+		}
+	}
+	// VP8 registrado como alternativa ao H.264: navegadores ou dispositivos
+	// sem perfil H.264 compatível ainda conseguem negociar vídeo.
 	if err := motor.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:     webrtc.MimeTypeH264,
+			MimeType:     webrtc.MimeTypeVP8,
 			ClockRate:    90000,
-			SDPFmtpLine:  "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
 			RTCPFeedback: feedbackDeVideo(),
 		},
-		PayloadType: 102,
+		PayloadType: 96,
 	}, webrtc.RTPCodecTypeVideo); err != nil {
-		erroSFU("nao foi possivel registrar H.264: %v", err)
+		erroSFU("nao foi possivel registrar VP8: %v", err)
 	}
 	if err := motor.RegisterCodec(webrtc.RTPCodecParameters{
 		RTPCodecCapability: webrtc.RTPCodecCapability{
-			MimeType:  webrtc.MimeTypeOpus,
-			ClockRate: 48000,
-			Channels:  2,
+			MimeType:    webrtc.MimeTypeOpus,
+			ClockRate:   48000,
+			Channels:    2,
+			SDPFmtpLine: opusSDPFmtpLine,
 		},
 		PayloadType: 111,
 	}, webrtc.RTPCodecTypeAudio); err != nil {
@@ -167,38 +423,22 @@ func NovoSFU(portaMidia int, enderecoPublico string) *SFU {
 	// Compartilhar tela pelo site e pelo celular nao aparecia para ninguem por
 	// causa disto. Fixar o papel faz a renegociacao vinda do cliente valer.
 	ajustes.SetAnsweringDTLSRole(webrtc.DTLSRoleServer)
+	// Janela ampla de replay SRTP/SRTCP para permitir retransmissoes NACK e
+	// reordenacao de pacotes em rajadas 1080p60/4K sem descarte silencioso.
+	ajustes.SetSRTPReplayProtectionWindow(512)
+	ajustes.SetSRTCPReplayProtectionWindow(512)
 
+	udpBuffer := lerBufferUDPSFU()
 	if portaMidia > 0 {
 		conexao, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: portaMidia})
 		if err != nil {
 			erroSFU("nao consegui abrir a porta de midia %d: %v", portaMidia, err)
 			erroSFU("seguindo com porta sorteada; quem estiver fora da rede pode nao conectar")
 		} else {
-			// Buffer de recepcao grande, e nao o do sistema.
-			//
-			// Um quadro-chave de 1080p sai do encoder como centenas de pacotes
-			// praticamente juntos. Com o buffer padrao - 64 KB no Windows, 208
-			// KB em boa parte dos Linux - a rajada nao cabe, o kernel joga fora
-			// o que sobra e o quadro nunca fecha do outro lado. O sintoma
-			// engana: chegam bytes o tempo todo, mas o video fica em zero
-			// quadro por segundo, entao parece problema de codec e nao de
-			// buffer. Medido em loopback, onde nao ha rede para culpar: 23% dos
-			// pacotes perdidos a 1080p contra 0,5% a 720p.
-			//
-			// O kernel corta em silencio no teto configurado (net.core.rmem_max
-			// no Linux), entao pedir 8 MB nao garante 8 MB - garante o maior
-			// valor permitido, que ja e muito melhor que o padrao.
-			const bufferDeRecepcao = 8 << 20 // 8 MiB
-			if err := conexao.SetReadBuffer(bufferDeRecepcao); err != nil {
-				avisoSFU("nao consegui aumentar o buffer de recepcao: %v", err)
-				avisoSFU("rajadas de quadro-chave em 1080p podem perder pacote")
-			}
-			// O mesmo vale na saida: um IDR encaminhado para varios espectadores
-			// nao deve bloquear a goroutine de midia nem ser cortado pelo buffer
-			// pequeno do sistema operacional.
-			if err := conexao.SetWriteBuffer(bufferDeRecepcao); err != nil {
-				avisoSFU("nao consegui aumentar o buffer de envio: %v", err)
-			}
+			// Buffer de recepcao/envio grande (16 MiB por padrao, fallback 8 MiB,
+			// configuravel via GREENLABS_SFU_UDP_BUFFER) para absorver rajadas de
+			// quadros-chave em 1080p60/4K e fan-out simultaneo sem perda no kernel.
+			configurarBufferUDP(conexao, udpBuffer)
 			mux := webrtc.NewICEUDPMux(nil, conexao)
 			ajustes.SetICEUDPMux(mux)
 			fecharMidia = mux.Close
@@ -231,6 +471,8 @@ func NovoSFU(portaMidia int, enderecoPublico string) *SFU {
 		fecharMidia: fecharMidia,
 		salas:       make(map[string]map[string]*sessaoSFU),
 		faixas:      make(map[string][]*faixaEncaminhada),
+		minBitrate:  float32(limiteDoAmbiente("GREENLABS_SFU_MIN_BITRATE", 800000, 50000000)),
+		udpBuffer:   udpBuffer,
 		api: webrtc.NewAPI(webrtc.WithMediaEngine(motor),
 			webrtc.WithSettingEngine(ajustes)),
 		config: webrtc.Configuration{
@@ -338,12 +580,18 @@ func (s *SFU) Entrar(sala, peer string, enviar func([]byte)) error {
 		peer:    peer,
 		conexao: conexao,
 		enviar:  enviar,
-		saidas:  make(map[string]*webrtc.TrackLocalStaticRTP),
+		saidas:  make(map[string]*assinanteFaixa),
 	}
 
-	// Transceivers de recepção: sem eles o participante não teria onde publicar.
-	// Um de vídeo e um de áudio dão conta de tela mais som do sistema.
-	for _, tipo := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
+	// Transceivers de recepção: pré-alocamos 2 de vídeo e 2 de áudio para
+	// permitir publicação simultânea de tela + câmera (e áudio do sistema + microfone)
+	// sem precisar esperar uma renegociação extra para abrir novas m-lines.
+	for _, tipo := range []webrtc.RTPCodecType{
+		webrtc.RTPCodecTypeVideo,
+		webrtc.RTPCodecTypeVideo,
+		webrtc.RTPCodecTypeAudio,
+		webrtc.RTPCodecTypeAudio,
+	} {
 		if _, err := conexao.AddTransceiverFromKind(tipo,
 			webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
 			conexao.Close()
@@ -355,7 +603,19 @@ func (s *SFU) Entrar(sala, peer string, enviar func([]byte)) error {
 		if c == nil {
 			return // fim da coleta
 		}
-		enviar(mensagemDeCandidato(c.ToJSON()))
+		pacote := mensagemDeCandidato(c.ToJSON())
+		sessao.mu.Lock()
+		if sessao.fechada {
+			sessao.mu.Unlock()
+			return
+		}
+		if !sessao.ofertaEnviada {
+			sessao.iceSaidaPendentes = append(sessao.iceSaidaPendentes, pacote)
+			sessao.mu.Unlock()
+			return
+		}
+		sessao.mu.Unlock()
+		enviar(pacote)
 	})
 
 	conexao.OnTrack(func(faixa *webrtc.TrackRemote, receptor *webrtc.RTPReceiver) {
@@ -426,11 +686,11 @@ func (s *SFU) pedirChaveDeTudo(sala, peer string) {
 
 	pedidas := 0
 	for _, f := range faixas {
-		if f.dono == peer {
+		if f.dono == peer || f.origem == nil || f.origem.Kind() != webrtc.RTPCodecTypeVideo {
 			continue
 		}
 		sessao.mu.Lock()
-		inscrito := sessao.saidas[f.saida.ID()] != nil
+		inscrito := sessao.saidas[f.id] != nil
 		sessao.mu.Unlock()
 		if !inscrito {
 			continue
@@ -477,6 +737,15 @@ func (s *SFU) oferecer(sessao *sessaoSFU) error {
 	// Libera o marcador antes do callback: uma resposta rapida ja pode
 	// disparar a proxima oferta. A SignalingState protege a oferta pendente.
 	sessao.enviar(mensagemDeDescricao("offer", sessao.conexao.LocalDescription().SDP))
+
+	sessao.mu.Lock()
+	sessao.ofertaEnviada = true
+	pendentes := sessao.iceSaidaPendentes
+	sessao.iceSaidaPendentes = nil
+	sessao.mu.Unlock()
+	for _, pacote := range pendentes {
+		sessao.enviar(pacote)
+	}
 	return nil
 }
 
@@ -504,14 +773,15 @@ func (s *SFU) aoReceberFaixa(sala, dono string, origem *webrtc.TrackRemote) {
 	if streamID == "" {
 		streamID = "greenlabs-" + curto(dono)
 	}
-	saida, err := webrtc.NewTrackLocalStaticRTP(origem.Codec().RTPCodecCapability,
-		faixaID, streamID)
-	if err != nil {
-		erroSFU("nao foi possivel criar a faixa de saida: %v", err)
-		return
-	}
 
-	f := &faixaEncaminhada{sala: sala, dono: dono, origem: origem, saida: saida}
+	f := &faixaEncaminhada{
+		id:       faixaID,
+		streamID: streamID,
+		sala:     sala,
+		dono:     dono,
+		origem:   origem,
+		codec:    origem.Codec().RTPCodecCapability,
+	}
 
 	s.mu.Lock()
 	s.faixas[sala] = append(s.faixas[sala], f)
@@ -530,17 +800,18 @@ func (s *SFU) aoReceberFaixa(sala, dono string, origem *webrtc.TrackRemote) {
 		s.assinarComChave(sala, destino, f)
 	}
 
-	// Bombeia os pacotes da origem para a cópia. É aqui que o vídeo de fato
-	// atravessa o servidor - sem decodificar nada, só repassando RTP.
-	buffer := make([]byte, 1500)
+	// Bombeia os pacotes da origem para as filas desacopladas dos assinantes
+	// usando buffers RTP reutilizados (sync.Pool) e fan-out nao-bloqueante.
 	for {
-		n, _, err := origem.Read(buffer)
+		p := obterPacoteRTP()
+		n, _, err := origem.Read(p.buf)
 		if err != nil {
+			p.n = 0
+			poolPacoteRTP.Put(p)
 			break
 		}
-		// Pion ainda entrega aos outros destinos quando um binding falha.
-		// A origem só termina quando sua leitura termina, não quando alguém sai.
-		_, _ = saida.Write(buffer[:n])
+		p.n = n
+		f.encaminharPacote(p)
 	}
 
 	s.removerFaixa(sala, f)
@@ -570,18 +841,56 @@ func (s *SFU) pedirChave(sala string, f *faixaEncaminhada) {
 	})
 }
 
-// assinar entrega a faixa a um participante e renegocia com ele.
+// assinar entrega a faixa a um participante com TrackLocalStaticRTP proprio e
+// fila de envio nao-bloqueante.
 func (s *SFU) assinar(destino *sessaoSFU, f *faixaEncaminhada) {
 	destino.mu.Lock()
 	if destino.fechada {
 		destino.mu.Unlock()
 		return
 	}
-	if _, jaTem := destino.saidas[f.saida.ID()]; jaTem {
+	if _, jaTem := destino.saidas[f.id]; jaTem {
 		destino.mu.Unlock()
 		return
 	}
-	destino.saidas[f.saida.ID()] = f.saida
+	destino.mu.Unlock()
+
+	saida, err := webrtc.NewTrackLocalStaticRTP(f.codec, f.id, f.streamID)
+	if err != nil {
+		erroSFU("nao foi possivel criar a faixa de saida para %s: %v", curto(destino.peer), err)
+		return
+	}
+
+	capacidade := filaPacotesAudio
+	var aoVincular func()
+	if f.origem != nil && f.origem.Kind() == webrtc.RTPCodecTypeVideo {
+		capacidade = filaPacotesVideo
+		aoVincular = func() {
+			s.insistirNaChave(f.sala, f)
+		}
+	}
+
+	assinante := &assinanteFaixa{
+		TrackLocalStaticRTP: saida,
+		peer:                destino.peer,
+		faixa:               f,
+		fila:                make(chan *pacoteRTP, capacidade),
+		parar:               make(chan struct{}),
+		aoVincular:          aoVincular,
+	}
+
+	destino.mu.Lock()
+	if destino.fechada {
+		destino.mu.Unlock()
+		assinante.fechar()
+		return
+	}
+	if _, jaTem := destino.saidas[f.id]; jaTem {
+		destino.mu.Unlock()
+		assinante.fechar()
+		return
+	}
+	destino.saidas[f.id] = assinante
 	destino.mu.Unlock()
 
 	// AddTransceiverFromTrack, e nao AddTrack.
@@ -591,30 +900,49 @@ func (s *SFU) assinar(destino *sessaoSFU, f *faixaEncaminhada) {
 	// publicar. O resultado e a m-line de envio dela virando sendrecv e passando
 	// a carregar tambem a imagem de OUTRA pessoa.
 	//
-	// O Chrome lida com isso: ele dispara ontrack quando a direcao passa a
-	// receber. O libdatachannel nao - para ele a faixa daquele mid ja existe,
-	// nenhuma faixa nova aparece, e o cliente nativo ficava com a lista de
-	// transmissoes vazia enquanto o Electron, na mesma sala, via tudo. Dava para
-	// ver no SDP: "video mid 0 sendrecv".
-	//
 	// Cada faixa encaminhada ganhando o proprio transceiver sendonly e o
 	// desenho certo de qualquer jeito: misturar o que a pessoa publica com o que
 	// ela recebe na mesma m-line e o tipo de coisa que funciona ate parar de
 	// funcionar.
-	transceptor, err := destino.conexao.AddTransceiverFromTrack(f.saida,
+	transceptor, err := destino.conexao.AddTransceiverFromTrack(assinante,
 		webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly})
 	if err != nil {
 		erroSFU("nao foi possivel entregar a faixa a %s: %v", curto(destino.peer), err)
 		destino.mu.Lock()
-		delete(destino.saidas, f.saida.ID())
+		if destino.saidas[f.id] == assinante {
+			delete(destino.saidas, f.id)
+		}
 		destino.mu.Unlock()
+		assinante.fechar()
 		return
 	}
 
+	destino.mu.Lock()
+	if destino.fechada || destino.saidas[f.id] != assinante {
+		destino.mu.Unlock()
+		assinante.fechar()
+		_ = destino.conexao.RemoveTrack(transceptor.Sender())
+		return
+	}
+	assinante.sender = transceptor.Sender()
+	destino.mu.Unlock()
+
+	if !f.adicionarAssinante(assinante) {
+		destino.mu.Lock()
+		if destino.saidas[f.id] == assinante {
+			delete(destino.saidas, f.id)
+		}
+		destino.mu.Unlock()
+		assinante.fechar()
+		_ = destino.conexao.RemoveTrack(transceptor.Sender())
+		return
+	}
+
+	assinante.iniciar()
+
 	// Ler RTCP nao e opcional. E por este caminho que os interceptadores do
-	// Pion processam NACK (retransmissao), e tambem e daqui que chegam PLI/FIR
-	// quando o decodificador de um espectador perde a referencia. Sem drenar a
-	// fila, uma perda curta congelava o video ate o proximo IDR natural.
+	// Pion processam NACK (retransmissao), e tambem e daqui que chegam NACK,
+	// PLI/FIR e REMB dos espectadores.
 	go s.lerRTCPDaSaida(f, transceptor.Sender())
 }
 
@@ -630,6 +958,10 @@ func (s *SFU) lerRTCPDaSaida(f *faixaEncaminhada, sender *webrtc.RTPSender) {
 				// O SSRC visto pelo espectador e o da copia local. O publicador
 				// conhece o SSRC original, portanto geramos um PLI novo para ele.
 				s.pedirChaveParaFaixa(f)
+			case *rtcp.TransportLayerNack:
+				// Encaminha NACK do espectador ao publicador (SSRC original) para
+				// retransmissao imediata de pacotes perdidos sem congelar o video.
+				s.encaminharNACK(f, feedback)
 			case *rtcp.ReceiverEstimatedMaximumBitrate:
 				// O navegador publicador consegue reduzir bitrate com REMB. Troque
 				// apenas o SSRC, que mudou ao atravessar o TrackLocalStaticRTP.
@@ -643,9 +975,33 @@ func (s *SFU) pedirChaveParaFaixa(f *faixaEncaminhada) {
 	s.pedirChave(f.sala, f)
 }
 
+func (s *SFU) encaminharNACK(f *faixaEncaminhada, nack *rtcp.TransportLayerNack) {
+	if f.origem == nil || f.origem.Kind() != webrtc.RTPCodecTypeVideo || nack == nil || len(nack.Nacks) == 0 {
+		return
+	}
+	s.mu.RLock()
+	publicador := s.salas[f.sala][f.dono]
+	s.mu.RUnlock()
+	if publicador == nil {
+		return
+	}
+	copia := append([]rtcp.NackPair(nil), nack.Nacks...)
+	_ = publicador.conexao.WriteRTCP([]rtcp.Packet{
+		&rtcp.TransportLayerNack{
+			MediaSSRC: uint32(f.origem.SSRC()),
+			Nacks:     copia,
+		},
+	})
+}
+
 func (s *SFU) encaminharREMB(f *faixaEncaminhada, bitrate float32) {
 	if f.origem.Kind() != webrtc.RTPCodecTypeVideo || bitrate <= 0 {
 		return
+	}
+	// Piso de bitrate REMB: evita que um único espectador com conexão ruim
+	// derrube a qualidade do publicador para toda a sala.
+	if s.minBitrate > 0 && bitrate < s.minBitrate {
+		bitrate = s.minBitrate
 	}
 	s.mu.RLock()
 	publicador := s.salas[f.sala][f.dono]
@@ -678,6 +1034,9 @@ func (s *SFU) assinarComChave(sala string, destino *sessaoSFU, f *faixaEncaminha
 // isso acontece, quem está recebendo fica esperando um quadro-chave que nunca
 // vem, e a tela fica parada até alguém recomeçar a transmissão.
 func (s *SFU) insistirNaChave(sala string, f *faixaEncaminhada) {
+	if f.origem == nil || f.origem.Kind() != webrtc.RTPCodecTypeVideo {
+		return
+	}
 	f.chaveMu.Lock()
 	if f.repetindoChave {
 		f.chaveMu.Unlock()
@@ -691,7 +1050,9 @@ func (s *SFU) insistirNaChave(sala string, f *faixaEncaminhada) {
 			f.repetindoChave = false
 			f.chaveMu.Unlock()
 		}()
-		for _, espera := range []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond} {
+		// PLI imediato + uma retentativa em ~400ms para abertura quase instantanea
+		// do video mesmo se o primeiro RTCP se perder durante o bind.
+		for _, espera := range []time.Duration{0, atrasoRetryPLI} {
 			if espera > 0 {
 				time.Sleep(espera)
 			}
@@ -730,17 +1091,25 @@ func (s *SFU) removerFaixa(sala string, f *faixaEncaminhada) {
 	}
 	s.mu.Unlock()
 
+	f.encerrarAssinantes()
+
 	for _, destino := range destinos {
 		destino.mu.Lock()
-		delete(destino.saidas, f.saida.ID())
+		assinante := destino.saidas[f.id]
+		delete(destino.saidas, f.id)
+		fechada := destino.fechada
+		var sender *webrtc.RTPSender
+		if assinante != nil {
+			sender = assinante.sender
+		}
 		destino.mu.Unlock()
 
-		for _, remetente := range destino.conexao.GetSenders() {
-			if remetente.Track() == f.saida {
-				_ = destino.conexao.RemoveTrack(remetente)
-				_ = s.oferecer(destino)
-				break
-			}
+		if assinante != nil {
+			assinante.fechar()
+		}
+		if !fechada && sender != nil {
+			_ = destino.conexao.RemoveTrack(sender)
+			_ = s.oferecer(destino)
 		}
 	}
 }
@@ -803,6 +1172,17 @@ func (s *SFU) Descricao(sala, peer, tipo, sdp string) {
 			return
 		}
 		sessao.enviar(mensagemDeDescricao("answer", sessao.conexao.LocalDescription().SDP))
+
+		// Se alguma faixa nova apareceu enquanto respondíamos, dispara a oferta pendente.
+		sessao.mu.Lock()
+		pendente := sessao.renegociarDepois
+		sessao.renegociarDepois = false
+		sessao.mu.Unlock()
+		if pendente {
+			if err := s.oferecer(sessao); err != nil {
+				erroSFU("renegociacao pos-oferta com %s falhou: %v", curto(peer), err)
+			}
+		}
 	}
 }
 
@@ -860,7 +1240,17 @@ func (s *SFU) Sair(sala, peer string) {
 	}
 	sessao.mu.Lock()
 	sessao.fechada = true
+	assinantes := make([]*assinanteFaixa, 0, len(sessao.saidas))
+	for _, a := range sessao.saidas {
+		assinantes = append(assinantes, a)
+	}
+	sessao.saidas = make(map[string]*assinanteFaixa)
 	sessao.mu.Unlock()
+
+	for _, a := range assinantes {
+		a.faixa.removerAssinante(a)
+		a.fechar()
+	}
 	_ = sessao.conexao.Close()
 }
 

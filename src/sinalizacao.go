@@ -6,11 +6,14 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,18 +30,88 @@ type Servidor struct {
 	rede       net.Listener
 	Port       int
 	vagas      chan struct{}
+	limitador  *limitadorPorIP
+	corsOrigem string
+	adminToken string
 	conexoesMu sync.Mutex
 	conexoes   map[*Conn]struct{}
 	encerrando bool
+}
+
+// limitadorPorIP controla o número de novas conexões WebSocket por minuto por IP.
+type limitadorPorIP struct {
+	limite int // conexões por minuto; <= 0 desativa
+	mu     sync.Mutex
+	janelas map[string]*janelaIP
+}
+
+type janelaIP struct {
+	inicio time.Time
+	cont   int
+}
+
+func novoLimitadorPorIP(limite int) *limitadorPorIP {
+	return &limitadorPorIP{
+		limite:  limite,
+		janelas: make(map[string]*janelaIP),
+	}
+}
+
+func (l *limitadorPorIP) permitir(ip string, agora time.Time) bool {
+	if l == nil || l.limite <= 0 {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// Limpeza preguiçosa para evitar crescimento infinito do mapa sob ataques de IPs distintos.
+	if len(l.janelas) > 4096 {
+		for k, j := range l.janelas {
+			if agora.Sub(j.inicio) >= time.Minute {
+				delete(l.janelas, k)
+			}
+		}
+	}
+
+	j, ok := l.janelas[ip]
+	if !ok || agora.Sub(j.inicio) >= time.Minute {
+		l.janelas[ip] = &janelaIP{inicio: agora, cont: 1}
+		return true
+	}
+	if j.cont >= l.limite {
+		return false
+	}
+	j.cont++
+	return true
+}
+
+func lerRateLimit() int {
+	bruto, definido := os.LookupEnv("GREENLABS_RATE_LIMIT")
+	if !definido || strings.TrimSpace(bruto) == "" {
+		return 60
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(bruto))
+	if err != nil || n < 0 {
+		return 60
+	}
+	return n
 }
 
 // sfu pode ser nil: sem ele o servidor so apresenta as pessoas umas as outras
 // e o video vai direto entre elas, que e o modo padrao.
 func Iniciar(porta int, sfu *SFU) (*Servidor, error) {
 	hub := NovoHub(sfu)
-	s := &Servidor{hub: hub,
-		vagas:    make(chan struct{}, limiteDoAmbiente("GREENLABS_MAX_CONEXOES", 12000, 100000)),
-		conexoes: make(map[*Conn]struct{}),
+	corsOrigem := strings.TrimSpace(os.Getenv("GREENLABS_CORS_ORIGIN"))
+	if corsOrigem == "" {
+		corsOrigem = "*"
+	}
+	s := &Servidor{
+		hub:        hub,
+		vagas:      make(chan struct{}, limiteDoAmbiente("GREENLABS_MAX_CONEXOES", 12000, 100000)),
+		limitador:  novoLimitadorPorIP(lerRateLimit()),
+		corsOrigem: corsOrigem,
+		adminToken: strings.TrimSpace(os.Getenv("GREENLABS_ADMIN_TOKEN")),
+		conexoes:   make(map[*Conn]struct{}),
 	}
 
 	mux := http.NewServeMux()
@@ -53,11 +126,12 @@ func Iniciar(porta int, sfu *SFU) (*Servidor, error) {
 		MaxHeaderBytes:    32 << 10,
 	}
 
-	ouvinte, err := net.Listen("tcp", ":"+itoa(porta))
+	ouvinteBruto, err := net.Listen("tcp", ":"+itoa(porta))
 	if err != nil {
 		hub.Parar()
 		return nil, err
 	}
+	ouvinte := ouvinteNoDelay{Listener: ouvinteBruto}
 	s.rede = ouvinte
 	s.Port = ouvinte.Addr().(*net.TCPAddr).Port
 
@@ -69,7 +143,27 @@ func Iniciar(porta int, sfu *SFU) (*Servidor, error) {
 	}()
 
 	registrar("Servidor de Sinalizacao GreenLabs rodando em http://0.0.0.0:%d", s.Port)
+	if hub.ProtegidoPorSenha() {
+		registrar("Protecao por senha global ativa (GREENLABS_SERVER_PASSWORD)")
+	}
 	return s, nil
+}
+
+// ouvinteNoDelay ativa TCP_NODELAY logo no Accept para reduzir a latencia
+// desde o handshake HTTP/WebSocket ate os pacotes de sinalizacao e ICE.
+type ouvinteNoDelay struct {
+	net.Listener
+}
+
+func (o ouvinteNoDelay) Accept() (net.Conn, error) {
+	c, err := o.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	if nodelay, ok := c.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nodelay.SetNoDelay(true)
+	}
+	return c, nil
 }
 
 func (s *Servidor) Fechar() {
@@ -97,15 +191,59 @@ func (s *Servidor) rotear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.aplicarCORS(w)
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	caminho := r.URL.Path
 	switch {
+	case strings.HasPrefix(caminho, "/dashboard"):
+		s.responderDashboard(w)
 	case strings.HasPrefix(caminho, "/rooms"):
+		if !s.autorizarAdmin(w, r) {
+			return
+		}
 		s.responderSalas(w)
 	case strings.HasPrefix(caminho, "/stats"):
+		if !s.autorizarAdmin(w, r) {
+			return
+		}
 		s.responderEstatisticas(w)
+	case strings.HasPrefix(caminho, "/metrics"):
+		if !s.autorizarAdmin(w, r) {
+			return
+		}
+		s.responderMetricas(w)
 	default:
 		s.responderRaiz(w)
 	}
+}
+
+func (s *Servidor) aplicarCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", s.corsOrigem)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+}
+
+func (s *Servidor) autorizarAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if s.adminToken == "" {
+		return true
+	}
+	recebido := ""
+	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		recebido = strings.TrimSpace(auth[7:])
+	}
+	if recebido == "" {
+		recebido = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if subtle.ConstantTimeCompare([]byte(recebido), []byte(s.adminToken)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="greenlabs"`)
+		http.Error(w, "Nao autorizado", http.StatusUnauthorized)
+		return false
+	}
+	return true
 }
 
 func ehPedidoWebSocket(r *http.Request) bool {
@@ -116,6 +254,12 @@ func ehPedidoWebSocket(r *http.Request) bool {
 // --------------------------------------------------------------- WebSocket
 
 func (s *Servidor) atenderWebSocket(w http.ResponseWriter, r *http.Request) {
+	ip := enderecoRemoto(r)
+	if !s.limitador.permitir(ip, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "Muitas conexoes; tente novamente em instantes", http.StatusTooManyRequests)
+		return
+	}
 	select {
 	case s.vagas <- struct{}{}:
 		defer func() { <-s.vagas }()
@@ -213,6 +357,7 @@ type participanteJSON struct {
 
 type salaJSON struct {
 	Total         int                `json:"total"`
+	Protegida     bool               `json:"protegida"`
 	Participantes []participanteJSON `json:"participantes"`
 }
 
@@ -229,6 +374,9 @@ type estatisticasJSON struct {
 	ConexoesAtivas  int    `json:"activeConnections"`
 	LimiteConexoes  int    `json:"maxConnections"`
 	LimitePorSala   int    `json:"maxPeersPerRoom"`
+	SFU             bool   `json:"sfu"`
+	ServerProtected bool   `json:"serverProtected"`
+	Versao          string `json:"version"`
 }
 
 type respostaEstatisticas struct {
@@ -251,7 +399,11 @@ func (s *Servidor) responderSalas(w http.ResponseWriter) {
 		for _, p := range membros {
 			lista = append(lista, participanteJSON{ID: p.id, Nome: p.Nome(), PingMs: p.pingMs.Load()})
 		}
-		salas[id] = salaJSON{Total: len(membros), Participantes: lista}
+		salas[id] = salaJSON{
+			Total:         len(membros),
+			Protegida:     s.hub.senhas[id] != "",
+			Participantes: lista,
+		}
 	}
 	s.hub.mu.RUnlock()
 
@@ -272,9 +424,59 @@ func (s *Servidor) responderEstatisticas(w http.ResponseWriter) {
 			ConexoesAtivas:  len(s.vagas),
 			LimiteConexoes:  cap(s.vagas),
 			LimitePorSala:   s.hub.limitePorSala,
+			SFU:             s.hub.sfu != nil,
+			ServerProtected: s.hub.ProtegidoPorSenha(),
+			Versao:          versao,
 		},
 		SalasAtivas: s.hub.TotalSalas(),
 	}, true)
+}
+
+func (s *Servidor) responderMetricas(w http.ResponseWriter) {
+	w.Header().Set("content-type", "text/plain; version=0.0.4; charset=utf-8")
+	sfuAtivo := 0
+	if s.hub.sfu != nil {
+		sfuAtivo = 1
+	}
+	protegido := 0
+	if s.hub.ProtegidoPorSenha() {
+		protegido = 1
+	}
+	uptime := time.Since(s.hub.iniciadoInstante).Seconds()
+	fmt.Fprintf(w,
+		"# HELP greenlabs_active_connections Current active WebSocket connections.\n"+
+			"# TYPE greenlabs_active_connections gauge\n"+
+			"greenlabs_active_connections %d\n"+
+			"# HELP greenlabs_max_connections Configured maximum concurrent connections.\n"+
+			"# TYPE greenlabs_max_connections gauge\n"+
+			"greenlabs_max_connections %d\n"+
+			"# HELP greenlabs_active_rooms Current number of active rooms.\n"+
+			"# TYPE greenlabs_active_rooms gauge\n"+
+			"greenlabs_active_rooms %d\n"+
+			"# HELP greenlabs_connections_total Total WebSocket connections accepted since start.\n"+
+			"# TYPE greenlabs_connections_total counter\n"+
+			"greenlabs_connections_total %d\n"+
+			"# HELP greenlabs_messages_relayed_total Total signaling messages relayed between peers.\n"+
+			"# TYPE greenlabs_messages_relayed_total counter\n"+
+			"greenlabs_messages_relayed_total %d\n"+
+			"# HELP greenlabs_uptime_seconds Server uptime in seconds.\n"+
+			"# TYPE greenlabs_uptime_seconds gauge\n"+
+			"greenlabs_uptime_seconds %.3f\n"+
+			"# HELP greenlabs_sfu_enabled Whether SFU media relay mode is enabled (1=yes, 0=no).\n"+
+			"# TYPE greenlabs_sfu_enabled gauge\n"+
+			"greenlabs_sfu_enabled %d\n"+
+			"# HELP greenlabs_server_protected Whether a server-wide password is enabled (1=yes, 0=no).\n"+
+			"# TYPE greenlabs_server_protected gauge\n"+
+			"greenlabs_server_protected %d\n",
+		len(s.vagas),
+		cap(s.vagas),
+		s.hub.TotalSalas(),
+		s.hub.totalConexoes.Load(),
+		s.hub.totalRepassadas.Load(),
+		uptime,
+		sfuAtivo,
+		protegido,
+	)
 }
 
 func (s *Servidor) responderRaiz(w http.ResponseWriter) {
