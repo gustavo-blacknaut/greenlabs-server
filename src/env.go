@@ -21,7 +21,7 @@ func CarregarEnv(caminho string) bool {
 
 	leitor := bufio.NewScanner(arquivo)
 	for leitor.Scan() {
-		linha := strings.TrimSpace(leitor.Text())
+		linha := strings.TrimSpace(strings.TrimPrefix(leitor.Text(), "\uFEFF"))
 		if linha == "" || strings.HasPrefix(linha, "#") {
 			continue
 		}
@@ -44,7 +44,7 @@ func CarregarEnv(caminho string) bool {
 			_ = os.Setenv(chave, valor)
 		}
 	}
-	return true
+	return leitor.Err() == nil
 }
 
 // ResolverPorta escolhe a porta, em ordem de prioridade:
