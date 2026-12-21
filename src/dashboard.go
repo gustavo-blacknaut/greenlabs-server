@@ -75,7 +75,7 @@ const dashboardHTML = `<!DOCTYPE html>
   }
   .auth-bar.show { display: flex; }
   .auth-bar input {
-    flex: 1; min-width: 220px; background: var(--bg); color: var(--text);
+    flex: 1; min-width: min(220px, 100%); background: var(--bg); color: var(--text);
     border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 13px;
   }
   .auth-bar button {
@@ -113,7 +113,7 @@ const dashboardHTML = `<!DOCTYPE html>
   .section-head h2 { font-size: 15px; font-weight: 600; }
   .refresh-info { font-size: 12px; color: var(--muted); }
 
-  .rooms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .rooms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 14px; }
   .room-card {
     background: var(--card); border: 1px solid var(--border); border-radius: 16px;
     padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
@@ -165,7 +165,7 @@ const dashboardHTML = `<!DOCTYPE html>
       </div>
     </div>
     <div class="badges">
-      <span class="badge" id="statusBadge"><span class="dot" id="statusDot"></span><span id="statusText">Conectando...</span></span>
+      <span class="badge" id="statusBadge"><span class="dot" id="statusDot"></span><span id="statusText" role="status">Conectando...</span></span>
       <span class="badge blue" id="modeBadge">Modo: —</span>
       <span class="badge amber" id="serverLockBadge" style="display:none">Servidor protegido por senha</span>
       <span class="badge" id="uptimeBadge">Uptime: —</span>
@@ -174,7 +174,7 @@ const dashboardHTML = `<!DOCTYPE html>
 
   <div class="auth-bar" id="authBar">
     <span style="font-size:13px;color:var(--amber);font-weight:600;">Token administrativo necessário:</span>
-    <input type="password" id="tokenInput" placeholder="Cole o GREENLABS_ADMIN_TOKEN">
+    <input type="password" id="tokenInput" aria-label="Token de administrador" placeholder="Cole o GREENLABS_ADMIN_TOKEN">
     <button id="tokenBtn">Autenticar</button>
   </div>
 
@@ -268,11 +268,21 @@ const dashboardHTML = `<!DOCTYPE html>
     return "bad";
   }
 
+  let timer;
+  let pedido;
+  let htmlAnterior;
+
   async function atualizar() {
+    clearTimeout(timer);
+    pedido?.abort();
+    if (document.hidden) return;
+    pedido = new AbortController();
+    const { signal } = pedido;
+    const limite = setTimeout(() => pedido?.signal === signal && pedido.abort(), 10000);
     try {
       const [rStats, rRooms] = await Promise.all([
-        fetch("/stats", { headers: headers() }),
-        fetch("/rooms", { headers: headers() })
+        fetch("/stats", { headers: headers(), signal }),
+        fetch("/rooms", { headers: headers(), signal })
       ]);
 
       if (rStats.status === 401 || rRooms.status === 401) {
@@ -281,10 +291,12 @@ const dashboardHTML = `<!DOCTYPE html>
         $("statusText").textContent = "Autenticação necessária";
         return;
       }
+      if (!rStats.ok || !rRooms.ok) throw new Error("HTTP");
       authBar.classList.remove("show");
 
       const statsData = await rStats.json();
       const roomsData = await rRooms.json();
+      if (signal.aborted) return;
       const st = statsData.estatisticas || {};
 
       $("statusDot").className = "dot";
@@ -317,12 +329,12 @@ const dashboardHTML = `<!DOCTYPE html>
       const salas = roomsData.salas || {};
       const nomes = Object.keys(salas).sort();
       const container = $("roomsContainer");
-      if (nomes.length === 0) {
+      if (nomes.length === 0 && htmlAnterior !== "") {
+        htmlAnterior = "";
         container.className = "empty";
         container.textContent = "Nenhuma sala ativa no momento.";
-      } else {
-        container.className = "rooms-grid";
-        container.innerHTML = nomes.map((nome) => {
+      } else if (nomes.length) {
+        const html = nomes.map((nome) => {
           const sala = salas[nome];
           const lockClass = sala.protegida ? "protected" : "open";
           const lockLabel = sala.protegida ? "Protegida" : "Aberta";
@@ -344,16 +356,25 @@ const dashboardHTML = `<!DOCTYPE html>
             '<div class="peers">' + peersHTML + '</div>' +
           '</div>';
         }).join("");
+        if (html !== htmlAnterior) {
+          container.className = "rooms-grid";
+          container.innerHTML = html;
+          htmlAnterior = html;
+        }
       }
       $("refreshInfo").textContent = "Atualizado às " + new Date().toLocaleTimeString("pt-BR");
     } catch (e) {
+      if (pedido.signal !== signal || document.hidden) return;
       $("statusDot").className = "dot err";
       $("statusText").textContent = "Sem conexão";
+    } finally {
+      clearTimeout(limite);
+      if (pedido.signal === signal && !document.hidden) timer = setTimeout(atualizar, 3000);
     }
   }
 
+  document.addEventListener("visibilitychange", atualizar);
   atualizar();
-  setInterval(atualizar, 3000);
 })();
 </script>
 </body>
