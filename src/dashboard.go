@@ -5,6 +5,7 @@ import "net/http"
 func (s *Servidor) responderDashboard(w http.ResponseWriter) {
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
@@ -222,7 +223,12 @@ const dashboardHTML = `<!DOCTYPE html>
 (function () {
   const params = new URLSearchParams(window.location.search);
   let token = params.get("token") || sessionStorage.getItem("gl_admin_token") || "";
-  if (params.get("token")) {
+  if (params.has("token")) {
+    params.delete("token");
+    const query = params.toString();
+    history.replaceState(null, "", location.pathname + (query ? "?" + query : "") + location.hash);
+  }
+  if (token) {
     sessionStorage.setItem("gl_admin_token", token);
   }
 
