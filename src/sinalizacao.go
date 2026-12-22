@@ -33,6 +33,7 @@ type Servidor struct {
 	limitador  *limitadorPorIP
 	corsOrigem string
 	adminToken string
+	soBearer   bool
 	conexoesMu sync.Mutex
 	conexoes   map[*Conn]struct{}
 	encerrando bool
@@ -40,8 +41,8 @@ type Servidor struct {
 
 // limitadorPorIP controla o número de novas conexões WebSocket por minuto por IP.
 type limitadorPorIP struct {
-	limite int // conexões por minuto; <= 0 desativa
-	mu     sync.Mutex
+	limite  int // conexões por minuto; <= 0 desativa
+	mu      sync.Mutex
 	janelas map[string]*janelaIP
 }
 
@@ -111,6 +112,7 @@ func Iniciar(porta int, sfu *SFU) (*Servidor, error) {
 		limitador:  novoLimitadorPorIP(lerRateLimit()),
 		corsOrigem: corsOrigem,
 		adminToken: strings.TrimSpace(os.Getenv("GREENLABS_ADMIN_TOKEN")),
+		soBearer:   strings.TrimSpace(os.Getenv("GREENLABS_ADMIN_HEADER_ONLY")) == "1",
 		conexoes:   make(map[*Conn]struct{}),
 	}
 
@@ -200,7 +202,7 @@ func (s *Servidor) rotear(w http.ResponseWriter, r *http.Request) {
 	caminho := r.URL.Path
 	switch {
 	case strings.HasPrefix(caminho, "/dashboard"):
-		s.responderDashboard(w)
+		s.responderDashboard(w, r)
 	case strings.HasPrefix(caminho, "/rooms"):
 		if !s.autorizarAdmin(w, r) {
 			return
@@ -235,7 +237,7 @@ func (s *Servidor) autorizarAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if auth := r.Header.Get("Authorization"); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
 		recebido = strings.TrimSpace(auth[7:])
 	}
-	if recebido == "" {
+	if recebido == "" && !s.soBearer {
 		recebido = strings.TrimSpace(r.URL.Query().Get("token"))
 	}
 	if subtle.ConstantTimeCompare([]byte(recebido), []byte(s.adminToken)) != 1 {

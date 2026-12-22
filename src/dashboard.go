@@ -2,10 +2,14 @@ package main
 
 import "net/http"
 
-func (s *Servidor) responderDashboard(w http.ResponseWriter) {
+func (s *Servidor) responderDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("content-type", "text/html; charset=utf-8")
 	w.Header().Set("cache-control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if s.soBearer && r.URL.Query().Has("token") {
+		http.Redirect(w, r, "/dashboard", http.StatusSeeOther)
+		return
+	}
 	_, _ = w.Write([]byte(dashboardHTML))
 }
 
